@@ -266,9 +266,12 @@ SELECT 'sensor_series', count(*) FROM sensor_series;
 ```sql
 SELECT
     relname AS table,
-    pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
-    pg_size_pretty(pg_relation_size(relid))       AS table_only,
-    pg_size_pretty(pg_total_relation_size(relid) - pg_relation_size(relid)) AS indexes
+    pg_size_pretty(pg_total_relation_size(relid))   AS total_size,
+    pg_size_pretty(pg_relation_size(relid))         AS heap_only,
+    pg_size_pretty(pg_indexes_size(relid))          AS indexes,
+    pg_size_pretty(pg_total_relation_size(relid)
+                   - pg_relation_size(relid)
+                   - pg_indexes_size(relid))        AS toast
 FROM pg_catalog.pg_statio_user_tables
 WHERE relname IN ('sensor_points', 'sensor_series')
 ORDER BY pg_total_relation_size(relid) DESC;
@@ -277,18 +280,20 @@ ORDER BY pg_total_relation_size(relid) DESC;
 In my run:
 
 ```
-     table     | total_size | table_only | indexes
----------------+------------+------------+---------
- sensor_points | 42 MB      | 25 MB      | 17 MB
- sensor_series | ~15-17 MB  | ~8 kB      | ~15 MB
+     table     | total_size | heap_only | indexes  |  toast
+---------------+------------+-----------+----------+----------
+ sensor_points | 42 MB      | 25 MB     | 17 MB    | ~32 kB
+ sensor_series | ~15-17 MB  | ~8 kB     | ~48 kB   | ~15-17 MB
 ```
+
+> A note on the query: a common shortcut for "index size" is `pg_total_relation_size - pg_relation_size`, but `pg_relation_size` excludes TOAST, so for an array table that shortcut lumps **TOAST and indexes together** and makes the indexes look enormous. They aren't. We use `pg_indexes_size` to measure the indexes directly and back out TOAST as the remainder — which is where the array data actually lives.
 
 (The array table's exact total wobbles a megabyte or two between runs depending on how TOAST compresses — that's normal.) `sensor_points` is ~2.5–3× larger overall. Two things to notice:
 
-- The row-per-point **index alone (17 MB)** is bigger than the *entire* array table's heap, because it carries an entry for every one of the 261K rows. The array table's index has **50 entries**.
-- The array table's `table_only` is a tiny **few kB** — but its total is ~15 MB. Where did the data go? Into **TOAST**.
+- The row-per-point **index alone (17 MB)** is bigger than the *entire* array table — heap, indexes, and TOAST combined — because it carries an entry for every one of the 261K rows. The array table's index has **50 entries** and weighs in at tens of **kilobytes**.
+- The array table's `heap_only` is a tiny **few kB** and its indexes are tiny too — but its total is ~15-17 MB. Where did the data go? Into **TOAST**.
 
-> **TOAST is the asterisk you must understand.** Postgres stores large values (like our big arrays) out-of-line in a side table called TOAST, often compressed. `pg_relation_size` (the `table_only` column) doesn't count it; `pg_total_relation_size` does. So the array data is real and accounted for — it's just stored compactly out-of-line. If you want to see it explicitly:
+> **TOAST is the asterisk you must understand.** Postgres stores large values (like our big arrays) out-of-line in a side table called TOAST, often compressed. `pg_relation_size` (the `heap_only` column) doesn't count it; `pg_total_relation_size` does. So the array data is real and accounted for — it's just stored compactly out-of-line. If you want to see it explicitly:
 >
 > ```sql
 > SELECT c.relname,
@@ -381,11 +386,13 @@ In my run, for the **whole-series read**:
 | | Buffers touched (`shared hit`) | Execution time |
 |---|---|---|
 | Design A (row-per-point) | **455** | ~4 ms |
-| Design B (array-per-series) | **101** | ~12 ms |
+| Design B (array-per-series) | **~50** | ~6–12 ms |
+
+(The exact Design B buffer count moves a little with how the arrays get TOASTed — I saw 48 — but it's always *roughly an order of magnitude* below Design A's 455, never close to it.)
 
 Read that carefully, because it's the crux of the whole tutorial:
 
-- **On I/O, Design B wins big** — 101 pages vs 455. It fetches *one row* and unnests it, versus a bitmap scan over hundreds of heap pages. On a cold cache or a network-attached disk, fewer buffers is a real, large advantage.
+- **On I/O, Design B wins big** — ~50 pages vs 455, nearly 10× fewer. It fetches *one row* and unnests it, versus a bitmap scan over hundreds of heap pages. On a cold cache or a network-attached disk, fewer buffers is a real, large advantage.
 - **On warm-cache wall-clock, Design A can be faster** — because `unnest` is a CPU-bound function scan that materializes 26K rows in memory, while Design A's bitmap index scan is extremely well-optimized when the pages are already cached.
 
 **So "arrays are faster to read" is a myth as stated.** The accurate version: *arrays read far less data (fewer buffers/less I/O), which matters most when data isn't already in RAM; row-per-point can win on CPU-bound, warm-cache scans.* Which one is faster in *your* system depends on cache hit rate, disk type, and row width.
@@ -396,7 +403,7 @@ That's why the array model shines for **bulk transfer and full-series analytics*
 
 ### Optional: measure the cold-cache case (where the I/O win becomes a time win)
 
-The warm-cache timings above flatter Design A, because the data is already sitting in RAM — Postgres's shared buffers *and* the OS page cache. In production, the data you want often *isn't* cached, and that's exactly when "touch 4× fewer pages" turns into "finish 4× sooner." Let's approximate a cold read.
+The warm-cache timings above flatter Design A, because the data is already sitting in RAM — Postgres's shared buffers *and* the OS page cache. In production, the data you want often *isn't* cached, and that's exactly when "touch ~10× fewer pages" turns into "finish much sooner." Let's approximate a cold read.
 
 First, note that `DISCARD ALL` does **not** do this — it resets your session, but the pages stay in shared buffers (you'll still see `shared hit=...` in the plan). To actually cold-start the buffer pool, **restart Postgres**, which flushes its shared buffers:
 
@@ -481,6 +488,8 @@ FROM generate_series(
     INTERVAL '30 minutes') AS ts;
 ```
 
+(We skip the optional `location` column here, so this row's `location` is simply null — it's nullable by design. Populate it too if you want this series to carry the same metadata as the others.)
+
 New reading type, zero DDL, zero deploy, zero downstream coordination. The schema didn't change — the data grew. That decoupling of *what you measure* from *how you store it* is the single most underrated benefit of the array model.
 
 ---
@@ -538,7 +547,7 @@ In my run, the result is the opposite of the naïve expectation:
 This is the honest, measured nuance most "use arrays, it's faster!" posts skip. **The array model's write advantage is not raw insert speed.** It shows up in the things that scale with row *count* rather than data *volume*:
 
 1. **Index maintenance.** Design A maintains a B-tree over 261,610 entries; Design B over 50. As the table grows to millions of rows and the index no longer fits in cache, A's per-insert index cost climbs while B's stays flat.
-2. **Change-event volume.** This is the big one. If each inserted row emits a change event (the transactional-outbox pattern, logical replication, Debezium-style CDC), Design A produces **261,610 events per building** and Design B produces **50**. That 5,000× difference in event volume is what turns a multi-hour downstream sync into a multi-minute one — *not* the local insert speed.
+2. **Change-event volume.** This is the big one. If each inserted row emits a change event (the transactional-outbox pattern, logical replication, Debezium-style CDC), Design A produces **261,610 events per building** and Design B produces **50** — a ~5,000× difference that is what turns a multi-hour downstream sync into a multi-minute one, *not* the local insert speed. (One caveat to keep the comparison honest: this counts Design A's *best case*, where all five reading types share a row. If reading types stream in independently — one row each — Design A emits 5× more still, and the gap widens further. The point isn't the exact multiplier; it's that B's event count tracks *series*, not *points*.)
 3. **Update/upsert churn.** Re-ingesting a building in Design A touches up to 261,610 rows (and emits that many events again). In Design B it touches 50.
 
 So the real-world "hours → minutes" win from array storage isn't "the `INSERT` got faster." It's "we stopped generating a quarter-million rows and a quarter-million downstream events per dataset." Measure the *system*, not just the statement.
@@ -569,14 +578,14 @@ These are the *measured* results from the run above, not hand-waving:
 
 | Dimension | Row-per-point (Design A) | Array-per-series (Design B) | Winner |
 |---|---|---|---|
-| Rows for 1 dataset | 261,610 | 50 | **B** (5,000×) |
-| Total size (incl. TOAST) | 42 MB | 15 MB | **B** (~3×) |
-| Index size | 17 MB (261K entries) | small (50 entries) | **B** |
-| Whole-series read — **I/O** | 455 buffers | 101 buffers | **B** |
+| Rows for 1 dataset | 261,610 | 50 | **B** (~5,000×) |
+| Total size (incl. TOAST) | 42 MB | ~15-17 MB | **B** (~3×) |
+| Index size | 17 MB (261K entries) | ~48 kB (50 entries) | **B** |
+| Whole-series read — **I/O** | 455 buffers | ~50 buffers | **B** (~10×) |
 | Whole-series read — **warm-cache time** | ~4 ms | ~12 ms | **A** |
 | Narrow point/range read | B-tree seek to slice | unnest whole series, then filter | **A** |
 | Bulk `INSERT` wall-clock | ~410 ms | ~1,210 ms (sort + fold) | **A** |
-| Change-event volume | 261,610 per dataset | 50 per dataset | **B** (5,000×) |
+| Change-event volume | 261,610 per dataset | 50 per dataset | **B** (~5,000×) |
 | Add a new reading type | `ALTER TABLE` + deploy + backfill | `INSERT` a row | **B** |
 | Per-point update | `UPDATE ... WHERE` (easy) | rewrite the whole array | **A** |
 
@@ -609,7 +618,7 @@ Neither schema is "correct" — they optimize for opposite access patterns. Use 
 1. **The shape of your data is a performance decision** — often a bigger one than indexes or query tuning. You watched 261,610 rows become 50 with no loss of information (same averages, same answers).
 2. **`unnest` makes array columns fully queryable** — fold on write, expand on read, scoped to only the rows you touch.
 3. **Decoupling "what you measure" from "how you store it"** turns schema changes into ordinary inserts.
-4. **Measure the system, not the statement — and don't trust the hype.** This tutorial deliberately produced two results that contradict the usual "arrays are just faster" narrative: the array `INSERT` was *slower* (sorting cost), and the array whole-series read was *slower on warm-cache wall-clock* (CPU-bound unnest) even while touching **4× fewer buffers**. The array model's real wins are **row count, storage, and especially downstream event volume** — which is exactly what dominates a real ingest/sync/CDC pipeline. The local microbenchmark and the production bottleneck are not the same thing.
+4. **Measure the system, not the statement — and don't trust the hype.** This tutorial deliberately produced two results that contradict the usual "arrays are just faster" narrative: the array `INSERT` was *slower* (sorting cost), and the array whole-series read was *slower on warm-cache wall-clock* (CPU-bound unnest) even while touching **~10× fewer buffers**. The array model's real wins are **row count, storage, and especially downstream event volume** — which is exactly what dominates a real ingest/sync/CDC pipeline. The local microbenchmark and the production bottleneck are not the same thing.
 5. **Every model is a trade-off.** Pick the one that matches your real access pattern — and now you can *prove* which that is, because you've measured both on your own machine.
 
 That intuition — earned from real numbers you generated yourself, including the counterintuitive ones — is worth far more than any rule of thumb or blog headline.
